@@ -30,20 +30,37 @@ try:
     from selenium.webdriver.common.action_chains import ActionChains
     from selenium.webdriver.support.ui import WebDriverWait
     from selenium.webdriver.support import expected_conditions as EC
+    from selenium.common.exceptions import (
+        NoAlertPresentException, UnexpectedAlertPresentException, WebDriverException)
     SELENIUM_AVAILABLE = True
 except ImportError:
     SELENIUM_AVAILABLE = False
 
+import safety
+from safety import SafetySettings, PostHistory
+
 # ──────────────────────────────────────────────────────────────────────────────
 # Config helpers
 # ──────────────────────────────────────────────────────────────────────────────
-CONFIG_FILE = "fb_poster_config.json"
+def app_dir():
+    """Folder for config / results / history: next to the .exe or the script,
+    so files don't end up wherever the app happened to be launched from."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+CONFIG_FILE  = os.path.join(app_dir(), "fb_poster_config.json")
+HISTORY_FILE = os.path.join(app_dir(), "fb_poster_history.json")
+RESULTS_DIR  = os.path.join(app_dir(), "result")
+FAILED_TXT   = os.path.join(app_dir(), "failed_groups.txt")
+
 
 def resource_path(relative_path):
     try:
         base_path = sys._MEIPASS
     except Exception:
-        base_path = os.path.abspath(".")
+        base_path = os.path.dirname(os.path.abspath(__file__))
     return os.path.join(base_path, relative_path)
 
 
@@ -66,8 +83,14 @@ class FacebookPosterGUI:
         self.anonymous_var    = tk.BooleanVar(value=False)
         self.background_var   = tk.BooleanVar(value=False)
         self.user_data_dir    = tk.StringVar(value=r"C:\selenium_profile")
-        self.cooldown_min_var = tk.IntVar(value=45)
-        self.cooldown_max_var = tk.IntVar(value=70)
+        self.cooldown_min_var = tk.IntVar(value=90)
+        self.cooldown_max_var = tk.IntVar(value=180)
+        _d = SafetySettings()
+        self.daily_cap_var    = tk.IntVar(value=_d.daily_cap)
+        self.max_per_run_var  = tk.IntVar(value=_d.max_per_run)
+        self.break_every_var  = tk.IntVar(value=_d.long_break_every)
+        self.dup_days_var     = tk.IntVar(value=_d.duplicate_window_days)
+        self.shuffle_var      = tk.BooleanVar(value=True)
 
         self.image_paths            = []
         self.groups                 = []
@@ -76,15 +99,17 @@ class FacebookPosterGUI:
         self._stop_event            = threading.Event()
         self._pause_event           = threading.Event()
         self.csv_path               = None
-        self.consecutive_errors     = 0   # legacy — kept for general exceptions
-        self.consecutive_same_errors = 0  # counts same-type errors in a row
-        self.last_error_type        = None  # tracks the type of the last error
+        self.consecutive_failures   = 0   # any failure in a row (reset on success)
+        self.history                = PostHistory(HISTORY_FILE)
+        self._run_cfg               = None  # snapshot of the UI taken on the main thread
 
         self.success_count = 0
         self.fail_count    = 0
+        self.skip_count    = 0
 
         self._build_ui()
         self._load_config()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # ══════════════════════════════════════════════════════════════════════════
     # UI construction
@@ -220,11 +245,30 @@ class FacebookPosterGUI:
         def _on_canvas_configure(e):
             _canvas.itemconfig(_win, width=e.width)
         def _on_mousewheel(e):
-            _canvas.yview_scroll(int(-1 * (e.delta / 120)), "units")
+            if getattr(e, "num", None) == 4:
+                step = -1
+            elif getattr(e, "num", None) == 5:
+                step = 1
+            else:
+                step = int(-1 * (e.delta / 120)) or (-1 if e.delta > 0 else 1)
+            _canvas.yview_scroll(step, "units")
+
+        def _bind_wheel(_e):
+            _canvas.bind_all("<MouseWheel>", _on_mousewheel)
+            _canvas.bind_all("<Button-4>", _on_mousewheel)
+            _canvas.bind_all("<Button-5>", _on_mousewheel)
+
+        def _unbind_wheel(_e):
+            _canvas.unbind_all("<MouseWheel>")
+            _canvas.unbind_all("<Button-4>")
+            _canvas.unbind_all("<Button-5>")
 
         left.bind("<Configure>", _on_frame_configure)
         _canvas.bind("<Configure>", _on_canvas_configure)
-        _canvas.bind_all("<MouseWheel>", _on_mousewheel)
+        # Only scroll this panel while the mouse is over it (previously the
+        # wheel scrolled this panel even when you were over the log or groups).
+        left_outer.bind("<Enter>", _bind_wheel)
+        left_outer.bind("<Leave>", _unbind_wheel)
 
         # ── Login Mode ────────────────────────────────────────────────────
         mode_frame = tk.LabelFrame(left, text=" Login Mode ", bg=CARD, font=("Segoe UI", 9))
@@ -272,6 +316,7 @@ class FacebookPosterGUI:
                        font=("Segoe UI", 9)).pack(anchor="w", padx=6, pady=2)
         tk.Checkbutton(opt_frame, text="Use Background Image  (≤125 chars)",
                        variable=self.background_var, bg=CARD,
+                       command=self._update_char_count,
                        font=("Segoe UI", 9)).pack(anchor="w", padx=6, pady=2)
 
         # Post text
@@ -284,8 +329,9 @@ class FacebookPosterGUI:
 
         # Char counter
         self.char_count_var = tk.StringVar(value="0 chars")
-        tk.Label(left, textvariable=self.char_count_var, bg=CARD,
-                 fg=MUTED, font=("Segoe UI", 8)).grid(row=5, column=0, columnspan=2, sticky="e")
+        self.char_count_lbl = tk.Label(left, textvariable=self.char_count_var, bg=CARD,
+                                       fg=MUTED, font=("Segoe UI", 8))
+        self.char_count_lbl.grid(row=5, column=0, columnspan=2, sticky="e")
         self.post_text.bind("<KeyRelease>", self._update_char_count)
 
         # Images
@@ -374,16 +420,41 @@ class FacebookPosterGUI:
         cd_frame = tk.Frame(card, bg=CARD)
         cd_frame.grid(row=1, column=1, sticky="w")
         tk.Label(cd_frame, text="Min:", bg=CARD, font=("Segoe UI", 9)).pack(side=tk.LEFT)
-        tk.Spinbox(cd_frame, from_=5, to=300, textvariable=self.cooldown_min_var,
+        tk.Spinbox(cd_frame, from_=safety.MIN_COOLDOWN_FLOOR, to=1800,
+                   textvariable=self.cooldown_min_var,
                    width=6, font=("Segoe UI", 9)).pack(side=tk.LEFT, padx=(2, 12))
         tk.Label(cd_frame, text="Max:", bg=CARD, font=("Segoe UI", 9)).pack(side=tk.LEFT)
-        tk.Spinbox(cd_frame, from_=5, to=600, textvariable=self.cooldown_max_var,
+        tk.Spinbox(cd_frame, from_=safety.MIN_COOLDOWN_FLOOR, to=3600,
+                   textvariable=self.cooldown_max_var,
                    width=6, font=("Segoe UI", 9)).pack(side=tk.LEFT, padx=2)
+        tk.Label(cd_frame, text=f"(minimum {safety.MIN_COOLDOWN_FLOOR}s)",
+                 bg=CARD, fg="#65676b", font=("Segoe UI", 8)).pack(side=tk.LEFT, padx=6)
+
+        # ── Account safety ────────────────────────────────────────────────
+        def spin_row(r, text, var, lo, hi, hint):
+            lbl(r, text)
+            f = tk.Frame(card, bg=CARD)
+            f.grid(row=r, column=1, sticky="w")
+            tk.Spinbox(f, from_=lo, to=hi, textvariable=var, width=6,
+                       font=("Segoe UI", 9)).pack(side=tk.LEFT)
+            tk.Label(f, text=hint, bg=CARD, fg="#65676b",
+                     font=("Segoe UI", 8)).pack(side=tk.LEFT, padx=6)
+
+        spin_row(2, "Daily post limit (24 h):", self.daily_cap_var, 1, 100,
+                 "counted across all runs")
+        spin_row(3, "Max posts per run:", self.max_per_run_var, 1, 100, "")
+        spin_row(4, "Long break after every:", self.break_every_var, 1, 50,
+                 "posts (10–20 min break)")
+        spin_row(5, "Skip repeat posts for:", self.dup_days_var, 0, 60,
+                 "days (same text to same group; 0 = off)")
+        lbl(6, "Shuffle group order:")
+        tk.Checkbutton(card, variable=self.shuffle_var, bg=CARD,
+                       text="randomize order each run").grid(row=6, column=1, sticky="w")
 
         # Save / Load config
-        lbl(2, "Configuration:")
+        lbl(7, "Configuration:")
         cfg_frame = tk.Frame(card, bg=CARD)
-        cfg_frame.grid(row=2, column=1, sticky="w")
+        cfg_frame.grid(row=7, column=1, sticky="w")
         tk.Button(cfg_frame, text="💾  Save Config",
                   command=self.save_config, bg="#1877f2", fg="white",
                   relief=tk.FLAT, font=("Segoe UI", 9), padx=10, pady=4
@@ -451,16 +522,17 @@ class FacebookPosterGUI:
     def _update_char_count(self, _event=None):
         txt = self.post_text.get("1.0", tk.END).strip()
         n = len(txt)
-        color = "#fa3e3e" if (self.background_var.get() and n > 125) else "#65676b"
-        self.char_count_var.set(f"{n} chars")
-        # find label and recolour
-        for child in self.post_text.master.winfo_children():
-            if isinstance(child, tk.Label) and "chars" in (child.cget("textvariable") or ""):
-                child.config(fg=color)
+        over = self.background_var.get() and n > 125
+        color = "#fa3e3e" if over else "#65676b"
+        self.char_count_var.set(f"{n} chars" + ("  (will be cut to 125)" if over else ""))
+        self.char_count_lbl.config(fg=color)
 
     def _update_group_count(self, _event=None):
-        lines = [l for l in self.groups_text.get("1.0", tk.END).split("\n") if l.strip()]
-        self.grp_count_lbl.config(text=f"{len(lines)} groups")
+        groups, invalid = safety.parse_groups(self.groups_text.get("1.0", tk.END))
+        txt = f"{len(groups)} groups"
+        if invalid:
+            txt += f"  ({len(invalid)} invalid)"
+        self.grp_count_lbl.config(text=txt)
 
     def browse_directory(self):
         d = filedialog.askdirectory()
@@ -473,7 +545,9 @@ class FacebookPosterGUI:
             filetypes=[("Image files", "*.png *.jpg *.jpeg *.gif")]
         )
         if files:
-            self.image_paths.extend(files)
+            for f in files:
+                if f not in self.image_paths:
+                    self.image_paths.append(f)
             self.image_label.config(text=f"{len(self.image_paths)} image(s) selected")
 
     def clear_images(self):
@@ -486,8 +560,12 @@ class FacebookPosterGUI:
             filetypes=[("Text files", "*.txt"), ("All files", "*.*")]
         )
         if path:
-            with open(path, "r", encoding="utf-8") as f:
-                content = f.read()
+            try:
+                with open(path, "r", encoding="utf-8-sig") as f:
+                    content = f.read()
+            except (OSError, UnicodeDecodeError) as e:
+                messagebox.showerror("Import failed", f"Could not read file:\n{e}")
+                return
             self.groups_text.delete("1.0", tk.END)
             self.groups_text.insert("1.0", content.strip())
             self._update_group_count()
@@ -520,18 +598,37 @@ class FacebookPosterGUI:
             "login_mode":   self.login_mode_var.get(),
             "anonymous":    self.anonymous_var.get(),
             "background":   self.background_var.get(),
-            "cooldown_min": self.cooldown_min_var.get(),
-            "cooldown_max": self.cooldown_max_var.get(),
+            "cooldown_min": self._int(self.cooldown_min_var, 90),
+            "cooldown_max": self._int(self.cooldown_max_var, 180),
+            "daily_cap":    self._int(self.daily_cap_var, 20),
+            "max_per_run":  self._int(self.max_per_run_var, 15),
+            "break_every":  self._int(self.break_every_var, 5),
+            "dup_days":     self._int(self.dup_days_var, 7),
+            "shuffle":      self.shuffle_var.get(),
             "groups":       self.groups_text.get("1.0", tk.END).strip(),
         }
-        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, indent=2)
+        # The password is never written to disk.
+        try:
+            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, indent=2)
+        except OSError as e:
+            messagebox.showerror("Save failed", f"Could not save config:\n{e}")
+            return
         messagebox.showinfo("Saved", f"Config saved to {CONFIG_FILE}")
 
-    def _load_config(self):
-        if os.path.exists(CONFIG_FILE):
+    @staticmethod
+    def _int(var, default):
+        """IntVar.get() raises TclError when a spinbox is empty or not a number."""
+        try:
+            return int(var.get())
+        except (tk.TclError, ValueError):
+            return default
+
+    def _load_config(self, path=None, show_errors=False):
+        path = path or CONFIG_FILE
+        if os.path.exists(path):
             try:
-                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                with open(path, "r", encoding="utf-8") as f:
                     cfg = json.load(f)
                 self.email_var.set(cfg.get("email", ""))
                 self.user_data_dir.set(cfg.get("user_data_dir", r"C:\selenium_profile"))
@@ -539,25 +636,33 @@ class FacebookPosterGUI:
                 self._on_login_mode_change()
                 self.anonymous_var.set(cfg.get("anonymous", False))
                 self.background_var.set(cfg.get("background", False))
-                self.cooldown_min_var.set(cfg.get("cooldown_min", 45))
-                self.cooldown_max_var.set(cfg.get("cooldown_max", 70))
+                lo, hi = safety.effective_cooldown_range(cfg.get("cooldown_min", 90),
+                                                         cfg.get("cooldown_max", 180))
+                self.cooldown_min_var.set(lo)
+                self.cooldown_max_var.set(hi)
+                self.daily_cap_var.set(cfg.get("daily_cap", 20))
+                self.max_per_run_var.set(cfg.get("max_per_run", 15))
+                self.break_every_var.set(cfg.get("break_every", 5))
+                self.dup_days_var.set(cfg.get("dup_days", 7))
+                self.shuffle_var.set(cfg.get("shuffle", True))
                 groups = cfg.get("groups", "")
                 if groups:
                     self.groups_text.delete("1.0", tk.END)
                     self.groups_text.insert("1.0", groups)
                     self._update_group_count()
-            except Exception:
-                pass  # silently skip malformed config
+                return True
+            except Exception as e:
+                if show_errors:
+                    messagebox.showerror("Load failed", f"Could not read config:\n{e}")
+        return False
 
     def load_config_dialog(self):
         path = filedialog.askopenfilename(
             title="Load Config",
             filetypes=[("JSON files", "*.json"), ("All files", "*.*")]
         )
-        if path:
-            global CONFIG_FILE
-            CONFIG_FILE = path
-            self._load_config()
+        # Load from the chosen file without silently redirecting future saves there.
+        if path and self._load_config(path, show_errors=True):
             messagebox.showinfo("Loaded", f"Config loaded from:\n{path}")
 
     # ══════════════════════════════════════════════════════════════════════
@@ -587,7 +692,7 @@ class FacebookPosterGUI:
     def _update_chips(self):
         def _do():
             self.ok_chip.config(text=f"✅  {self.success_count}")
-            self.fail_chip.config(text=f"❌  {self.fail_count}")
+            self.fail_chip.config(text=f"❌  {self.fail_count + self.skip_count}")
         self.root.after(0, _do)
 
     # ══════════════════════════════════════════════════════════════════════
@@ -610,42 +715,119 @@ class FacebookPosterGUI:
         if not self.post_text.get("1.0", tk.END).strip():
             messagebox.showerror("Error", "Please enter post text.")
             return False
-        if not self.groups_text.get("1.0", tk.END).strip():
-            messagebox.showerror("Error", "Please enter at least one group ID.")
-            return False
 
-        mn, mx = self.cooldown_min_var.get(), self.cooldown_max_var.get()
+        groups, invalid = safety.parse_groups(self.groups_text.get("1.0", tk.END))
+        if not groups:
+            messagebox.showerror("Error", "Please enter at least one valid group ID or group URL.")
+            return False
+        if invalid:
+            preview = "\n".join(invalid[:5]) + ("\n…" if len(invalid) > 5 else "")
+            if not messagebox.askyesno(
+                    "Invalid group lines",
+                    f"{len(invalid)} line(s) are not valid group IDs/URLs and will be ignored:\n\n"
+                    f"{preview}\n\nContinue anyway?"):
+                return False
+
+        try:
+            mn, mx = int(self.cooldown_min_var.get()), int(self.cooldown_max_var.get())
+        except (tk.TclError, ValueError):
+            messagebox.showerror("Error", "Cooldown Min and Max must be whole numbers.")
+            return False
         if mn > mx:
             messagebox.showerror("Error", "Cooldown Min must be ≤ Cooldown Max.")
             return False
+
+        for var, name in ((self.daily_cap_var, "Daily post limit"),
+                          (self.max_per_run_var, "Max posts per run"),
+                          (self.break_every_var, "Long break after every"),
+                          (self.dup_days_var, "Skip repeat posts for")):
+            try:
+                int(var.get())
+            except (tk.TclError, ValueError):
+                messagebox.showerror("Error", f"'{name}' must be a whole number.")
+                return False
+
+        missing = [p for p in self.image_paths if not os.path.exists(p)]
+        if missing and not self.background_var.get():
+            messagebox.showerror("Missing images",
+                                 "These images no longer exist:\n" + "\n".join(missing[:5]))
+            return False
         return True
+
+    def _snapshot_config(self):
+        """Read every Tk variable here, on the main thread.
+        Tkinter is not thread-safe, so the worker thread must never call .get()."""
+        groups, _ = safety.parse_groups(self.groups_text.get("1.0", tk.END))
+        if self.shuffle_var.get():
+            random.shuffle(groups)
+        cd_min, cd_max = safety.effective_cooldown_range(
+            self._int(self.cooldown_min_var, 90), self._int(self.cooldown_max_var, 180))
+        settings = SafetySettings(
+            daily_cap=self._int(self.daily_cap_var, 20),
+            max_per_run=self._int(self.max_per_run_var, 15),
+            long_break_every=self._int(self.break_every_var, 5),
+            duplicate_window_days=self._int(self.dup_days_var, 7),
+        ).clamp()
+        return {
+            "email":       self.email_var.get().strip(),
+            "password":    self.password_var.get(),
+            "login_mode":  self.login_mode_var.get(),
+            "anonymous":   self.anonymous_var.get(),
+            "background":  self.background_var.get(),
+            "text":        self.post_text.get("1.0", tk.END).strip(),
+            "images":      [p for p in self.image_paths if os.path.exists(p)],
+            "user_data_dir": self.user_data_dir.get().strip(),
+            "cd_min":      cd_min,
+            "cd_max":      cd_max,
+            "groups":      groups,
+            "safety":      settings,
+        }
 
     # ══════════════════════════════════════════════════════════════════════
     # Start / Stop
     # ══════════════════════════════════════════════════════════════════════
     def start_posting(self):
+        if self.is_running:
+            return
         if not self.validate_inputs():
             return
 
+        cfg = self._snapshot_config()
+        st  = cfg["safety"]
+
+        used_today = self.history.posts_in_last_24h()
+        if used_today >= st.daily_cap:
+            messagebox.showwarning(
+                "Daily limit reached",
+                f"You already posted {used_today} times in the last 24 hours "
+                f"(limit {st.daily_cap}).\nTry again later.")
+            return
+
+        self._run_cfg                = cfg
+        self.groups                  = cfg["groups"]
         self.is_running              = True
         self.success_count           = 0
         self.fail_count              = 0
-        self.consecutive_errors      = 0
-        self.consecutive_same_errors = 0
-        self.last_error_type         = None
+        self.skip_count              = 0
+        self.consecutive_failures    = 0
         self._stop_event.clear()
         self._pause_event.clear()
 
         # ── Create timestamped CSV for this session ───────────────────────
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        try:
+            os.makedirs(RESULTS_DIR, exist_ok=True)
+            self.csv_path = os.path.join(RESULTS_DIR, f"fb_poster_results_{ts}.csv")
+            with open(self.csv_path, "w", newline="", encoding="utf-8") as f:
+                csv.writer(f).writerow(["Datetime", "Group ID", "Status", "Note"])
+            self.log(f"📄  Results CSV: {self.csv_path}")
+        except OSError as e:
+            self.csv_path = None
+            self.log(f"⚠️  Could not create results CSV ({e}) — continuing without it.")
 
-        folder_name = "result"
-        if not os.path.exists(folder_name):
-            os.makedirs(folder_name)
-        self.csv_path = f"result/fb_poster_results_{ts}.csv"
-        with open(self.csv_path, "w", newline="", encoding="utf-8") as f:
-            csv.writer(f).writerow(["Datetime", "Group ID", "Status", "Note"])
-        self.log(f"📄  Results CSV: {self.csv_path}")
+        self.log(f"🛡️  Safety: cooldown {cfg['cd_min']}–{cfg['cd_max']}s, "
+                 f"{st.max_per_run}/run, {st.daily_cap}/day "
+                 f"({used_today} used), break every {st.long_break_every} posts.")
 
         self.start_btn.config(state=tk.DISABLED)
         self.stop_btn.config(state=tk.NORMAL)
@@ -654,17 +836,30 @@ class FacebookPosterGUI:
         self.progress["value"] = 0
         self._update_chips()
 
-        groups_raw = self.groups_text.get("1.0", tk.END).strip()
-        self.groups = [g.strip() for g in groups_raw.splitlines() if g.strip()]
-
         threading.Thread(target=self._run_posting, daemon=True).start()
 
     def stop_posting(self):
-        self.is_running = False
         self._stop_event.set()
         self._pause_event.clear()   # unblock thread so it can see stop
+        self.pause_btn.config(text="⏸  Pause", bg="#e4e6eb", fg="#333")
         self.log("🛑 Stop requested — will halt after current group.")
         self._set_status("Stopping…")
+
+    def _on_close(self):
+        """Closing the window used to kill the worker and leave Chrome running."""
+        if self.is_running:
+            if not messagebox.askyesno("Quit", "Posting is still running. Stop and quit?"):
+                return
+            self._stop_event.set()
+            self._pause_event.clear()
+        drv = self.driver
+        self.driver = None
+        if drv is not None:
+            try:
+                drv.quit()
+            except Exception:
+                pass
+        self.root.destroy()
 
     def toggle_pause(self):
         if self._pause_event.is_set():
@@ -689,11 +884,25 @@ class FacebookPosterGUI:
             time.sleep(0.5)
         return self._stop_event.is_set()
 
+    def _sleep(self, seconds):
+        """Interruptible sleep that honours Pause and Stop. Returns True if stopped."""
+        end = time.time() + seconds
+        while time.time() < end:
+            if self._stop_event.is_set():
+                return True
+            if self._pause_event.is_set():
+                paused_at = time.time()
+                if self._pause_check():
+                    return True
+                end += time.time() - paused_at   # don't eat the delay while paused
+            time.sleep(min(0.5, max(0.0, end - time.time())))
+        return self._stop_event.is_set()
+
     def _finish_ui(self):
         def _do():
             self.start_btn.config(state=tk.NORMAL)
             self.stop_btn.config(state=tk.DISABLED)
-            self.pause_btn.config(state=tk.DISABLED, text="⏸  Pause", bg="#e4e6eb")
+            self.pause_btn.config(state=tk.DISABLED, text="⏸  Pause", bg="#e4e6eb", fg="#333")
             self._pause_event.clear()
         self.root.after(0, _do)
 
@@ -701,30 +910,22 @@ class FacebookPosterGUI:
     # Core automation (background thread)
     # ══════════════════════════════════════════════════════════════════════
     def _run_posting(self):
-        FB_EMAIL          = self.email_var.get().strip()
-        FB_PASSWORD       = self.password_var.get()
-        LOGIN_MODE        = self.login_mode_var.get()   # "auto" | "manual"
-        POST_ANONYMOUSLY  = self.anonymous_var.get()
-        USE_BACKGROUND    = self.background_var.get()
-        POST_TEXT         = self.post_text.get("1.0", tk.END).strip()
-        IMAGE_PATHS       = self.image_paths.copy()
-        USER_DATA_DIR     = self.user_data_dir.get()
-        CD_MIN            = self.cooldown_min_var.get()
-        CD_MAX            = self.cooldown_max_var.get()
-        TOTAL             = len(self.groups)
-
-        # Validate images on disk
-        for img in IMAGE_PATHS:
-            if not os.path.exists(img):
-                self.log(f"⚠️  Image not found — will skip: {img}")
+        cfg    = self._run_cfg
+        st     = cfg["safety"]
+        groups = cfg["groups"]
+        TOTAL  = len(groups)
+        driver = None
+        stop_reason = None
 
         # ── Chrome options ────────────────────────────────────────────────
         options = Options()
-        options.add_argument(f"--user-data-dir={USER_DATA_DIR}")
+        if cfg["user_data_dir"]:
+            options.add_argument(f"--user-data-dir={cfg['user_data_dir']}")
         options.add_argument("--disable-notifications")
         options.add_argument("--start-maximized")
         options.add_argument("--disable-blink-features=AutomationControlled")
-        options.add_argument("--no-sandbox")
+        # NOTE: "--no-sandbox" was removed. It turns off Chrome's security
+        # sandbox and is only needed inside Docker/root containers.
         options.add_argument("--disable-dev-shm-usage")
         options.add_experimental_option("excludeSwitches", ["enable-automation"])
         options.add_experimental_option("useAutomationExtension", False)
@@ -732,7 +933,14 @@ class FacebookPosterGUI:
         self.log("🚀  Launching Chrome…")
 
         try:
-            driver = webdriver.Chrome(options=options)
+            try:
+                driver = webdriver.Chrome(options=options)
+            except Exception as e:
+                msg = str(e).splitlines()[0] if str(e) else repr(e)
+                self.log(f"❌  Could not start Chrome: {msg}")
+                if "user data directory is already in use" in str(e).lower():
+                    self.log("   Close any other Chrome window using this profile and try again.")
+                return
             self.driver = driver
             wait    = WebDriverWait(driver, 25)
             actions = ActionChains(driver)
@@ -742,267 +950,268 @@ class FacebookPosterGUI:
                 {"source": "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});"}
             )
 
-            # ── Login ─────────────────────────────────────────────────────
-            # Step 1: Always open /login page first (works for both modes).
-            # Step 2: After credentials submitted (or user logs in manually),
-            #         wait until URL becomes facebook.com/ or facebook.com/home.php
-            #         — this also handles human-verification / 2FA pages naturally.
-            self.log("🌐  Opening Facebook login page…")
-            driver.get("https://www.facebook.com/login")
-            time.sleep(random.uniform(4, 6))
+            if not self._login(driver, wait, cfg):
+                return
 
-            # Check if we're already logged in (profile was saved in user-data-dir)
-            already_logged_in = self._is_home_page(driver)
+            self.log(f"\n🎭 Anonymous: {'ON' if cfg['anonymous'] else 'OFF'}")
+            self.log(f"🎨 Background: {'ON' if cfg['background'] else 'OFF'}\n")
 
-            if already_logged_in:
-                self.log("ℹ️  Already logged in (saved session) — proceeding.")
-
-            elif LOGIN_MODE == "auto":
-                try:
-                    # ── Fill email ────────────────────────────────────────
-                    email_inp = wait.until(EC.presence_of_element_located(
-                        (By.CSS_SELECTOR, "input[name='email']")
-                    ))
-                    email_inp.click()
-                    email_inp.clear()
-                    for ch in FB_EMAIL:
-                        email_inp.send_keys(ch)
-                        time.sleep(random.uniform(0.04, 0.10))
-                    time.sleep(random.uniform(0.8, 1.4))
-
-                    # ── Fill password ─────────────────────────────────────
-                    pass_inp = wait.until(EC.presence_of_element_located(
-                        (By.CSS_SELECTOR, "input[name='pass']")
-                    ))
-                    pass_inp.click()
-                    pass_inp.clear()
-                    for ch in FB_PASSWORD:
-                        pass_inp.send_keys(ch)
-                        time.sleep(random.uniform(0.04, 0.10))
-                    time.sleep(random.uniform(0.8, 1.4))
-
-                    # ── Click Log in button ───────────────────────────────
-                    login_btn = wait.until(EC.element_to_be_clickable(
-                        (By.CSS_SELECTOR, "div[aria-label='Log in'][role='button']")
-                    ))
-                    login_btn.click()
-                    self.log("🔐  Credentials submitted — waiting for home page…")
-                    self.log("⏳  (Human verification / 2FA will be waited on automatically)")
-
-                    # Wait for home page — handles 2FA / captcha too
-                    if not self._wait_for_home(driver):
-                        self.log("🛑  Did not reach home page — aborting.")
-                        return
-                    self.log("✅  Logged in successfully!")
-
-                except Exception as e:
-                    self.log(f"⚠️  Auto-login error: {e}")
-                    self.log("⏳  Waiting for manual completion…")
-                    if not self._wait_for_home(driver):
-                        self.log("🛑  Login not completed — aborting.")
-                        return
-
-            else:  # manual mode
-                self.log("👤  MANUAL LOGIN — Please log in in the Chrome window.")
-                self.log("⏳  Waiting until you reach the home/feed page…")
-                self._set_status("Waiting for manual login…")
-                if not self._wait_for_home(driver):
-                    self.log("🛑  Login wait cancelled or timed out.")
-                    return
-                self.log("✅  Manual login confirmed — starting to post!")
-
-            self.log(f"\n🎭 Anonymous: {'ON' if POST_ANONYMOUSLY else 'OFF'}")
-            self.log(f"🎨 Background: {'ON' if USE_BACKGROUND else 'OFF'}\n")
+            posted_this_run = 0
 
             # ── Group loop ────────────────────────────────────────────────
-            for idx, group in enumerate(self.groups, start=1):
-                if self._stop_event.is_set():
+            for idx, group in enumerate(groups, start=1):
+                if self._pause_check():
                     self.log("🛑  Stopped by user.")
                     break
 
-                # ── Pause checkpoint ──────────────────────────────────────
-                if self._pause_check():
-                    self.log("🛑  Stopped while paused.")
+                # ── Hard limits ───────────────────────────────────────────
+                if posted_this_run >= st.max_per_run:
+                    self.log(f"🛡️  Reached {st.max_per_run} posts for this run — stopping. "
+                             "Run again later for the remaining groups.")
+                    break
+                used = self.history.posts_in_last_24h()
+                if used >= st.daily_cap:
+                    self.log(f"🛡️  Daily limit reached ({used}/{st.daily_cap} in 24 h) — stopping.")
                     break
 
                 self._update_progress(idx, TOTAL)
                 self._set_status(f"Group {idx}/{TOTAL}: {group}")
                 self.log(f"\n[{idx}/{TOTAL}]  ➜  {group}")
 
-                try:
-                    driver.get(f"https://www.facebook.com/groups/{group}")
-                    time.sleep(random.uniform(6, 10))
+                if self.history.was_posted_recently(group, cfg["text"], st.duplicate_window_days):
+                    note = (f"Same text already posted here in the last "
+                            f"{st.duplicate_window_days} days")
+                    self.log(f"   ⏭️  {note} — skipping.")
+                    self.skip_count += 1
+                    self._update_chips()
+                    self._csv_write(group, "Skipped", note)
+                    continue   # nothing was loaded, no delay needed
 
-                    # ── Check if group page itself is unavailable ─────────
-                    # (deleted group, banned, or restricted) — just skip, never terminate
-                    group_src = driver.page_source
-                    UNAVAILABLE_MARKERS = [
-                        "This content isn\u2019t available",
-                        "This content isn't available",
-                        "This Page Isn\u2019t Available",
-                        "This Page Isn't Available",
-                        "page you requested cannot be displayed",
-                        "content isn\u2019t available right now",
-                    ]
-                    group_unavailable = any(m in group_src for m in UNAVAILABLE_MARKERS)
-                    if group_unavailable:
-                        reason = "Group page unavailable (deleted, banned, or restricted)"
-                        self.log(f"   ⚠️  {reason} — skipping.")
-                        self.fail_count += 1
-                        self._update_chips()
-                        self._csv_write(group, "Skipped", reason)
-                        continue   # never counts toward consecutive termination
+                outcome, note = self._post_to_group(driver, wait, actions, group, cfg)
 
-                    self._close_chat_windows(driver)
-
-                    # ── Open post box ─────────────────────────────────────
-                    self.log("   Clicking Write something / post box...")
-                    try:
-                        post_box = wait.until(EC.element_to_be_clickable((By.XPATH,
-                            "//div[@role='button']//span[contains(text(),'Write') or "
-                            "contains(text(),'Escribe') or contains(text(),'Crear')]"
-                        )))
-                        post_box.click()
-                    except Exception:
-                        raise Exception("Post box (Write something) not found on group page")
-                    time.sleep(5)
-
-                    # ── Anonymous toggle ──────────────────────────────────
-                    if POST_ANONYMOUSLY:
-                        self._enable_anonymous(driver, wait, actions)
-
-                    # ── Focus textbox ─────────────────────────────────────
-                    self.log("   Focusing post textbox...")
-                    try:
-                        textbox = wait.until(EC.presence_of_element_located((By.XPATH,
-                            "//div[@role='dialog']//div[@role='textbox' and @contenteditable='true']"
-                        )))
-                    except Exception:
-                        raise Exception("Post textbox not found inside dialog")
-                    actions.move_to_element(textbox).click().perform()
-                    time.sleep(random.uniform(1, 2))
-
-                    # ── Paste text ────────────────────────────────────────
-                    text_to_paste = POST_TEXT
-                    if USE_BACKGROUND:
-                        text_to_paste = POST_TEXT[:125]
-                        self._apply_background(driver, wait)
-
-                    if pyperclip:
-                        pyperclip.copy(text_to_paste)
-                        time.sleep(0.4)
-                        actions.key_down(Keys.CONTROL).send_keys("v").key_up(Keys.CONTROL).perform()
-                    else:
-                        textbox.send_keys(text_to_paste)
-
-                    self.log("   Text pasted.")
-                    time.sleep(random.uniform(3, 4))
-
-                    self._close_chat_windows(driver)
-
-                    # ── Image upload ──────────────────────────────────────
-                    if not USE_BACKGROUND and IMAGE_PATHS:
-                        self._upload_images(driver, wait, IMAGE_PATHS)
-
-                    # ── Click Post/Submit ─────────────────────────────────
-                    time.sleep(random.uniform(2, 3))
-                    try:
-                        self._click_post_button(driver, wait, actions)
-                    except Exception:
-                        raise Exception("Post/Submit button not found in dialog")
-
-                    # Wait for Facebook to process the post
-                    time.sleep(4)
-
-                    # ── Check for Facebook error dialog ───────────────────
-                    error_text, error_type = self._check_rate_limit(driver, group)
-
-                    if error_text:
-                        self.fail_count += 1
-                        self._update_chips()
-                        self._csv_write(group, "Failed", error_text)
-
-                        # Same-type consecutive tracking
-                        if error_type == self.last_error_type:
-                            self.consecutive_same_errors += 1
-                        else:
-                            self.consecutive_same_errors = 1
-                            self.last_error_type = error_type
-
-                        remaining = 5 - self.consecutive_same_errors
-                        self.log(
-                            f"   Error ({error_type}) #{self.consecutive_same_errors}/5"
-                            f" — {remaining} more of the same type before halt."
-                        )
-
-                        if self.consecutive_same_errors >= 5:
-                            self.log(
-                                f"   5 consecutive '{error_type}' errors — "
-                                "terminating to protect account."
-                            )
-                            break
-                        else:
-                            self.log("   Skipping to next group.")
-                            continue
-
-                    # ── Clean post ────────────────────────────────────────
-                    self.consecutive_same_errors = 0
-                    self.last_error_type         = None
-                    self.consecutive_errors      = 0
+                if outcome == "success":
+                    self.history.record(group, cfg["text"])
+                    posted_this_run += 1
+                    self.consecutive_failures = 0
                     self.success_count += 1
                     self._update_chips()
-                    self.log("   POST SUCCESSFUL")
-                    self._csv_write(group, "Success", "")
+                    self.log("   ✅  POST SUCCESSFUL")
+                    self._csv_write(group, "Success", note)
 
-                    # ── Cooldown (interruptible) ───────────────────────────
-                    cooldown = random.randint(CD_MIN, CD_MAX)
-                    self.log(f"   Cooling down {cooldown}s...")
-                    for _ in range(cooldown):
-                        if self._stop_event.is_set():
-                            break
-                        if self._pause_event.is_set():
-                            self.log("   Paused during cooldown...")
-                            if self._pause_check():
-                                break
-                            self.log("   Cooldown resumed.")
-                        time.sleep(1)
+                elif outcome == "skipped":
+                    self.skip_count += 1
+                    self._update_chips()
+                    self.log(f"   ⚠️  {note} — skipping.")
+                    self._csv_write(group, "Skipped", note)
 
-                except Exception as e:
-                    # General / unexpected errors — write specific reason to CSV
-                    err_msg = str(e)
-                    self.log(f"   ERROR for group '{group}': {err_msg}")
+                elif outcome == "stop":
                     self.fail_count += 1
                     self._update_chips()
-                    self._csv_write(group, "Failed", err_msg[:300])
+                    self._csv_write(group, "Failed", note)
+                    self._write_failed_groups_txt(group, note)
+                    stop_reason = note
+                    break
 
-                    # General exceptions count as same-type only if message matches
-                    err_type = "general_exception"
-                    if err_type == self.last_error_type:
-                        self.consecutive_errors += 1
-                    else:
-                        self.consecutive_errors = 1
-                        self.last_error_type = err_type
-
-                    if self.consecutive_errors >= 5:
-                        self.log("   5 consecutive general errors — terminating.")
+                else:   # "failed" or "transient"
+                    self.fail_count += 1
+                    self.consecutive_failures += 1
+                    self._update_chips()
+                    self.log(f"   ❌  {note}")
+                    self._csv_write(group, "Failed", note[:300])
+                    self._write_failed_groups_txt(group, note)
+                    if self.consecutive_failures >= st.max_consecutive_failures:
+                        stop_reason = (f"{self.consecutive_failures} failures in a row — "
+                                       "stopping to protect the account")
                         break
-                    continue
 
-            self.log(f"\n🏁  Done.  ✅ {self.success_count} succeeded  ❌ {self.fail_count} failed")
+                if idx == TOTAL:
+                    break
+
+                # ── Delay before the next group ───────────────────────────
+                # Delays now apply after failures and skips too. Before, a
+                # failure moved on to the next group instantly, which made the
+                # pattern faster (and more bot-like) exactly when FB was unhappy.
+                if outcome == "success" and posted_this_run % st.long_break_every == 0:
+                    delay = random.uniform(st.long_break_min, st.long_break_max)
+                    self.log(f"   ☕  Long break: {int(delay // 60)} min {int(delay % 60)} s "
+                             f"after {posted_this_run} posts…")
+                elif outcome == "skipped":
+                    delay = random.uniform(15, 40)
+                    self.log(f"   Waiting {int(delay)}s…")
+                else:
+                    delay = safety.next_cooldown(cfg["cd_min"], cfg["cd_max"],
+                                                 self.consecutive_failures)
+                    extra = " (backing off after failure)" if self.consecutive_failures else ""
+                    self.log(f"   Cooling down {int(delay)}s{extra}…")
+                if self._sleep(delay):
+                    self.log("🛑  Stopped by user.")
+                    break
+
+            if stop_reason:
+                self.log(f"\n🛑  STOPPED TO PROTECT YOUR ACCOUNT: {stop_reason}")
+                self.log("   Wait at least 24 hours and check Facebook for any warnings "
+                         "before running again.")
+
+            self.log(f"\n🏁  Done.  ✅ {self.success_count} posted  "
+                     f"❌ {self.fail_count} failed  ⏭️ {self.skip_count} skipped")
             if self.csv_path:
                 self.log(f"📄  Full results saved → {os.path.abspath(self.csv_path)}")
-            try:
-                driver.quit()
-            except Exception:
-                pass
 
         except Exception as e:
             self.log(f"❌  Fatal error: {e}\n{traceback.format_exc()}")
         finally:
+            # Always close Chrome — previously it stayed open when login was
+            # stopped/failed or a fatal error happened.
+            if driver is not None:
+                try:
+                    driver.quit()
+                except Exception:
+                    pass
+            self.driver = None
             self.is_running = False
             self._finish_ui()
-            self._set_status(f"Completed — ✅ {self.success_count}  ❌ {self.fail_count}")
-            self.root.after(0, lambda: self.progress.__setitem__("value", 100))
+            self._set_status(f"Finished — ✅ {self.success_count}  ❌ {self.fail_count}  "
+                             f"⏭️ {self.skip_count}" + ("  (stopped by safety check)" if stop_reason else ""))
+
+    # ──────────────────────────────────────────────────────────────────────
+    def _login(self, driver, wait, cfg) -> bool:
+        # Step 1: Always open /login page first (works for both modes).
+        # Step 2: After credentials submitted (or user logs in manually),
+        #         wait until URL becomes facebook.com/ or facebook.com/home.php
+        #         — this also handles human-verification / 2FA pages naturally.
+        self.log("🌐  Opening Facebook login page…")
+        driver.get("https://www.facebook.com/login")
+        if self._sleep(random.uniform(4, 6)):
+            return False
+
+        if self._is_home_page(driver):
+            self.log("ℹ️  Already logged in (saved session) — proceeding.")
+            return True
+
+        if cfg["login_mode"] == "auto":
+            try:
+                email_inp = wait.until(EC.presence_of_element_located(
+                    (By.CSS_SELECTOR, "input[name='email']")
+                ))
+                email_inp.click()
+                email_inp.clear()
+                for ch in cfg["email"]:
+                    email_inp.send_keys(ch)
+                    time.sleep(random.uniform(0.04, 0.10))
+                time.sleep(random.uniform(0.8, 1.4))
+
+                pass_inp = wait.until(EC.presence_of_element_located(
+                    (By.CSS_SELECTOR, "input[name='pass']")
+                ))
+                pass_inp.click()
+                pass_inp.clear()
+                for ch in cfg["password"]:
+                    pass_inp.send_keys(ch)
+                    time.sleep(random.uniform(0.04, 0.10))
+                time.sleep(random.uniform(0.8, 1.4))
+
+                # Pressing Enter in the password field works whether the
+                # login button is a <button> or a <div role=button>.
+                pass_inp.send_keys(Keys.ENTER)
+                self.log("🔐  Credentials submitted — waiting for home page…")
+                self.log("⏳  If Facebook asks for 2FA or verification, complete it in Chrome.")
+            except Exception as e:
+                self.log(f"⚠️  Auto-login error: {str(e).splitlines()[0] if str(e) else e}")
+                self.log("⏳  Please finish logging in manually in the Chrome window…")
+        else:
+            self.log("👤  MANUAL LOGIN — Please log in in the Chrome window.")
+            self.log("⏳  Waiting until you reach the home/feed page…")
+            self._set_status("Waiting for manual login…")
+
+        if not self._wait_for_home(driver):
+            self.log("🛑  Login not completed — aborting.")
+            return False
+        self.log("✅  Logged in successfully!")
+        return True
+
+    # ──────────────────────────────────────────────────────────────────────
+    def _post_to_group(self, driver, wait, actions, group, cfg):
+        """Post to one group. Returns (outcome, note) where outcome is
+        "success", "skipped", "failed", "transient" or "stop"."""
+        outcome, note = "failed", ""
+        try:
+            self._safe_get(driver, f"https://www.facebook.com/groups/{group}")
+            time.sleep(random.uniform(6, 10))
+
+            if safety.is_checkpoint_url(driver.current_url):
+                return "stop", f"Facebook redirected to a checkpoint/login page ({driver.current_url[:80]})"
+            kind, text = self._scan_for_warning(driver, cfg["text"])
+            if kind == "stop":
+                return "stop", f"Facebook warning: {text}"
+
+            self._close_chat_windows(driver)
+
+            # ── Open post box ─────────────────────────────────────────────
+            self.log("   Clicking Write something / post box...")
+            try:
+                post_box = WebDriverWait(driver, 15).until(EC.element_to_be_clickable((By.XPATH,
+                    "//div[@role='button']//span[contains(text(),'Write') or "
+                    "contains(text(),'Escribe') or contains(text(),'Crear')]"
+                )))
+            except Exception:
+                # Only now decide whether the group itself is unavailable.
+                # Checking the whole page source up front caused false skips,
+                # because "This content isn't available" also appears inside
+                # normal feeds (shared posts whose original was deleted).
+                if safety.find_pattern(self._main_text(driver), safety.UNAVAILABLE_PATTERNS):
+                    return "skipped", "Group page unavailable (deleted, private, or you were removed)"
+                return "failed", ("Post box not found — you may not be a member, "
+                                  "or posting is turned off in this group")
+            post_box.click()
+            time.sleep(random.uniform(4, 6))
+
+            # ── Anonymous toggle ──────────────────────────────────────────
+            if cfg["anonymous"]:
+                self._enable_anonymous(driver, wait, actions)
+
+            # ── Focus textbox ─────────────────────────────────────────────
+            self.log("   Focusing post textbox...")
+            try:
+                textbox = wait.until(EC.presence_of_element_located((By.XPATH,
+                    "//div[@role='dialog']//div[@role='textbox' and @contenteditable='true']"
+                )))
+            except Exception:
+                return "failed", "Post textbox not found inside dialog"
+            actions.move_to_element(textbox).click().perform()
+            time.sleep(random.uniform(1, 2))
+
+            # ── Text ──────────────────────────────────────────────────────
+            text_to_paste = cfg["text"]
+            if cfg["background"]:
+                if len(text_to_paste) > 125:
+                    self.log("   ✂️  Text cut to 125 characters for background mode.")
+                text_to_paste = text_to_paste[:125]
+                self._apply_background(driver, wait)
+
+            self._insert_text(driver, textbox, text_to_paste)
+            self.log("   Text inserted.")
+            time.sleep(random.uniform(3, 4))
+
+            self._close_chat_windows(driver)
+
+            # ── Image upload ──────────────────────────────────────────────
+            if not cfg["background"] and cfg["images"]:
+                self._upload_images(driver, wait, cfg["images"])
+
+            # ── Click Post/Submit ─────────────────────────────────────────
+            time.sleep(random.uniform(2, 3))
+            self._click_post_button(driver, wait, actions)
+
+            outcome, note = self._wait_post_result(driver, cfg["text"])
+            return outcome, note
+
+        except Exception as e:
+            msg = str(e).splitlines()[0] if str(e) else type(e).__name__
+            outcome, note = "failed", msg[:300]
+            return outcome, note
+        finally:
+            if outcome != "success":
+                self._discard_composer(driver)
 
     # ══════════════════════════════════════════════════════════════════════
     # Selenium helper methods
@@ -1178,18 +1387,158 @@ class FacebookPosterGUI:
             self.log(f"   ⚠️  Background selection failed: {e}")
 
     def _upload_images(self, driver, wait, paths):
+        """Attach images. Raises on failure so the group is marked Failed instead
+        of silently publishing the post without its images (old behaviour)."""
         self.log("   🖼️  Uploading images…")
+        abs_paths = [os.path.abspath(p) for p in paths if os.path.exists(p)]
+        if not abs_paths:
+            raise Exception("None of the selected images exist on disk")
         try:
-            abs_paths   = [os.path.abspath(p) for p in paths if os.path.exists(p)]
-            files_str   = "\n".join(abs_paths)
-            file_input  = wait.until(EC.presence_of_element_located(
+            file_input = wait.until(EC.presence_of_element_located(
                 (By.XPATH, "//div[@role='dialog']//input[@type='file']")
             ))
-            file_input.send_keys(files_str)
-            self.log(f"   ✅  {len(abs_paths)} image(s) uploaded")
-            time.sleep(5 + len(abs_paths) * 3)
-        except Exception as e:
-            self.log(f"   ⚠️  Image upload failed: {e}")
+        except Exception:
+            raise Exception("Image upload field not found in the post dialog")
+        file_input.send_keys("\n".join(abs_paths))
+        self.log(f"   ✅  {len(abs_paths)} image(s) attached")
+        time.sleep(5 + len(abs_paths) * 3)
+
+    def _safe_get(self, driver, url):
+        """driver.get() that survives a leftover 'Leave page?' browser alert
+        from a half-written post (which used to break every following group)."""
+        self._accept_alert(driver)
+        try:
+            driver.get(url)
+        except UnexpectedAlertPresentException:
+            self._accept_alert(driver)
+            driver.get(url)
+
+    @staticmethod
+    def _accept_alert(driver):
+        try:
+            driver.switch_to.alert.accept()
+            time.sleep(0.5)
+        except (NoAlertPresentException, WebDriverException):
+            pass
+
+    @staticmethod
+    def _main_text(driver) -> str:
+        """Visible text of the page's main area (falls back to <body>)."""
+        for xp in ("//div[@role='main']", "//body"):
+            try:
+                els = driver.find_elements(By.XPATH, xp)
+                if els:
+                    return els[0].text or ""
+            except WebDriverException:
+                continue
+        return ""
+
+    @staticmethod
+    def _scan_for_warning(driver, own_text: str = ""):
+        """Look for Facebook warnings in dialogs/alerts only (not the whole page,
+        so other people's posts in the feed can't trigger false alarms).
+        Returns (kind, text) where kind is "stop", "transient" or None."""
+        texts = []
+        try:
+            els = driver.find_elements(
+                By.XPATH,
+                "//div[@role='dialog'] | //div[@role='alertdialog'] | //div[@role='alert']")
+            for el in els:
+                try:
+                    t = (el.text or "").strip()
+                except WebDriverException:
+                    continue
+                if t:
+                    texts.append(t)
+        except WebDriverException:
+            return None, None
+        blob = "\n".join(texts)
+        if own_text:
+            blob = blob.replace(own_text, " ")   # ignore our own post text
+        kind = safety.classify_message(blob)
+        if not kind:
+            return None, None
+        pats = safety.STOP_PATTERNS if kind == "stop" else safety.TRANSIENT_PATTERNS
+        pat = safety.find_pattern(blob, pats)
+        # Return the line that contains the matched phrase, for the log / CSV.
+        for line in blob.splitlines():
+            if pat and pat.lower() in line.lower():
+                return kind, line.strip()[:300]
+        return kind, pat
+
+    def _insert_text(self, driver, textbox, text):
+        """Paste the post text. Restores the user's clipboard afterwards and uses
+        Cmd on macOS (Ctrl+V did nothing there)."""
+        pasted = False
+        if pyperclip:
+            previous = None
+            try:
+                previous = pyperclip.paste()
+            except Exception:
+                pass
+            try:
+                pyperclip.copy(text)
+                time.sleep(0.4)
+                mod = Keys.COMMAND if sys.platform == "darwin" else Keys.CONTROL
+                ActionChains(driver).key_down(mod).send_keys("v").key_up(mod).perform()
+                time.sleep(1)
+                pasted = bool((textbox.text or "").strip())
+            except Exception as e:
+                self.log(f"   ⚠️  Clipboard paste failed ({e}) — typing instead.")
+            finally:
+                if previous is not None:
+                    try:
+                        pyperclip.copy(previous)
+                    except Exception:
+                        pass
+        if not pasted:
+            if any(ord(c) > 0xFFFF for c in text):
+                raise Exception("Could not paste text, and ChromeDriver cannot type emoji. "
+                                "Install pyperclip (pip install pyperclip).")
+            textbox.send_keys(text)
+
+    def _wait_post_result(self, driver, own_text, timeout=30):
+        """After clicking Post, wait for the composer to close (= posted) while
+        watching for Facebook warnings. The old code waited a fixed 4 s and
+        counted the post as successful if no error text was seen yet."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            time.sleep(1.5)
+            if safety.is_checkpoint_url(driver.current_url):
+                return "stop", "Facebook redirected to a checkpoint page after posting"
+            kind, text = self._scan_for_warning(driver, own_text)
+            if kind == "stop":
+                self.log(f"   🛑  Facebook warning: {text}")
+                return "stop", f"Facebook warning: {text}"
+            if kind == "transient":
+                return "transient", f"Facebook error: {text}"
+            if driver.find_elements(By.XPATH, "//div[@role='button' and normalize-space(.)='Give feedback']"):
+                return "transient", "Facebook error dialog (Give feedback button present)"
+            composer_open = driver.find_elements(
+                By.XPATH, "//div[@role='dialog']//div[@role='textbox' and @contenteditable='true']")
+            if not composer_open:
+                note = ""
+                body = self._main_text(driver).lower()
+                if "pending" in body and "admin" in body:
+                    note = "Submitted — may be waiting for admin approval"
+                return "success", note
+        return "failed", "Post dialog did not close within 30 s — post may not have been submitted"
+
+    def _discard_composer(self, driver):
+        """Close a half-finished post dialog so it can't interfere with the next group."""
+        try:
+            ActionChains(driver).send_keys(Keys.ESCAPE).perform()
+            time.sleep(1)
+            for xp in ("//div[@role='dialog']//div[@role='button'][.//span[text()='Leave' or text()='Discard']]",
+                       "//div[@role='dialog']//div[@aria-label='Leave' or @aria-label='Discard'][@role='button']"):
+                btns = driver.find_elements(By.XPATH, xp)
+                if btns:
+                    driver.execute_script("arguments[0].click();", btns[0])
+                    time.sleep(1)
+                    break
+        except Exception:
+            pass
+        self._accept_alert(driver)
 
     def _click_post_button(self, driver, wait, actions):
         self.log("   🔍  Looking for Post/Submit button…")
@@ -1290,87 +1639,10 @@ class FacebookPosterGUI:
                 btn.click()
                 self.log("   ✅  Clicked (Direct)")
 
-    def _check_rate_limit(self, driver, group) -> tuple:
-        """
-        Scan the page for Facebook error dialogs after clicking Post.
-
-        Returns: (error_text: str, error_type: str) if an error is found,
-                 (None, None) if the post was clean.
-
-        error_type is used by the caller to track same-type consecutive errors.
-        Only 5 of the SAME type in a row triggers termination.
-
-        NOTE: 'This content is not available' is NOT included here — that is
-        a group-page-level issue handled before posting (group deleted/banned).
-        """
-
-        # ── Rate-limit patterns (type: "rate_limit") ─────────────────────
-        RATE_LIMIT_PATTERNS = [
-            "We limit how often you can post",
-            "You can try again later",
-        ]
-
-        # ── Server / request error patterns (type: "server_error") ────────
-        SERVER_ERROR_PATTERNS = [
-            "We\u2019re having trouble completing",   # curly apostrophe (real FB)
-            "We're having trouble completing",
-            "having trouble completing your request",
-            "We\u2019re sorry, but something went wrong",
-            "Something went wrong. Please try again",
-        ]
-
-        try:
-            page_src = driver.page_source
-        except Exception:
-            return None, None   # driver lost — outer except handles it
-
-        # ── Check rate-limit patterns ─────────────────────────────────────
-        for pat in RATE_LIMIT_PATTERNS:
-            if pat in page_src:
-                error_text = self._extract_error_text(driver, pat) or pat
-                self.log(f"   Rate-limit error detected: {error_text[:120]}")
-                self._write_failed_groups_txt(group, error_text)
-                return error_text, "rate_limit"
-
-        # ── Check server error patterns ───────────────────────────────────
-        for pat in SERVER_ERROR_PATTERNS:
-            if pat in page_src:
-                error_text = self._extract_error_text(driver, pat) or pat
-                self.log(f"   Server error detected: {error_text[:120]}")
-                self._write_failed_groups_txt(group, error_text)
-                return error_text, "server_error"
-
-        # ── Strategy B: Give feedback button (catches unlabeled dialogs) ──
-        fb_btns = driver.find_elements(
-            By.XPATH,
-            "//div[@role='button' and normalize-space(.)='Give feedback']"
-        )
-        if fb_btns:
-            error_text = "Facebook error dialog detected (Give feedback button present)"
-            self.log(f"   {error_text}")
-            self._write_failed_groups_txt(group, error_text)
-            return error_text, "fb_error_dialog"
-
-        return None, None   # No error — post was successful
-
-    def _extract_error_text(self, driver, pattern: str) -> str:
-        """Try to extract clean readable error text from the page using the matched pattern."""
-        try:
-            els = driver.find_elements(
-                By.XPATH, f'//div[contains(., "{pattern}")]'
-            )
-            for el in els:
-                t = (el.text or "").strip()
-                if 10 < len(t) < 400:
-                    return t
-        except Exception:
-            pass
-        return ""
-
     def _write_failed_groups_txt(self, group: str, error_text: str):
         """Append to legacy failed_groups.txt for backward compatibility."""
         try:
-            with open("failed_groups.txt", "a", encoding="utf-8") as f:
+            with open(FAILED_TXT, "a", encoding="utf-8") as f:
                 f.write(f"{datetime.now().isoformat()}  |  Group: {group}  |  {error_text}\n")
         except Exception:
             pass

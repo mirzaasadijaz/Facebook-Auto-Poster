@@ -18,13 +18,24 @@ A desktop automation tool for posting content to multiple Facebook groups automa
 - **Anonymous Posting** — toggles the "Post anonymously" switch inside the group post dialog using three fallback detection strategies
 - **Background Image Mode** — selects a random Facebook background colour for text-only posts (text capped at 125 characters)
 - **Image Upload** — attach one or more images (PNG, JPG, JPEG, GIF) to the post
-- **Configurable Cooldown** — random delay between posts (min/max in seconds) to reduce rate-limit risk
+- **Configurable Cooldown** — random delay between posts (min/max in seconds, never below 60 s)
+- **Group IDs or URLs** — paste either; duplicates are removed and invalid lines are flagged
 - Post button detection uses three-pass strategy (instant scan → broad scan → short wait) to find the Post/Submit button as fast as possible
 
+### Account Safety
+- **Stops immediately on any Facebook warning** — "We limit how often you can post", temporary blocks, checkpoints / identity confirmation, spam or Community Standards notices. The run ends and you're told to wait 24 h.
+- **Daily limit** (default 20 posts per rolling 24 h) — counted across runs, stored in `fb_poster_history.json`
+- **Max posts per run** (default 15)
+- **Long breaks** — a 10–20 minute pause after every N posts (default 5)
+- **No repeat posts** — the same text is not posted to the same group again within N days (default 7)
+- **Backoff on errors** — the cooldown doubles after each failure, and the run stops after 3 failures in a row
+- **Shuffled group order** each run (optional)
+- **Post confirmation** — a post only counts as successful once the post dialog actually closes
+
 ### Error Handling
-- **Pattern-based error detection** after each post (rate-limit messages, server errors, "Give feedback" dialog)
-- **Same-type consecutive error tracking** — only terminates if the same error type occurs 5 times in a row; different error types reset the counter
-- **Group unavailable detection** — if a group page cannot be loaded (deleted, banned, restricted), the group is skipped and logged; it never counts toward the termination counter
+- **Warnings are read from Facebook dialogs only**, so text inside other people's posts can't trigger false alarms
+- **Group unavailable detection** — if a group is deleted, private, or you were removed, it is skipped and logged
+- **Half-written posts are discarded** before moving on, so one failure doesn't break the next groups
 - **Pause / Resume** — pause the run at any point between posts without losing progress; resume when ready
 - **Stop** — cleanly halts the run after the current group finishes
 
@@ -60,34 +71,39 @@ Install dependencies:
 pip install selenium pyperclip Pillow
 ```
 
-You also need **Google Chrome** and a matching **ChromeDriver** on your system PATH.  
-Download ChromeDriver: https://chromedriver.chromium.org/downloads
+You also need **Google Chrome**. Selenium 4.6+ downloads the matching ChromeDriver automatically (Selenium Manager), so you no longer need to install it by hand.
+
+Extract `icons.zip` next to the script so the `icons/` folder exists (otherwise text links are shown instead of icons).
 
 ---
 
 ## Usage
 
 ```bash
-python facebook_auto_poster.py
+pip install -r requirements.txt
+python FB_Group-Poster.py
 ```
 
 1. Select **Auto Login** or **Manual Login**
 2. Enter your post text
 3. Paste your group IDs (one per line) or import from a `.txt` file
 4. Optionally add images or enable background / anonymous mode
-5. Adjust cooldown in the **Settings** tab
+5. Check cooldown and safety limits in the **Settings** tab
 6. Click **Start Posting**
 
-Results are saved automatically to a CSV file in the same folder as the script.
+Results are saved automatically to a CSV file in the `result/` folder next to the script.
 
 ---
 
 ## Project Structure
 
 ```
-facebook_auto_poster.py   Main application (GUI + automation)
-fb_poster_config.json     Auto-saved configuration (created on first save)
-fb_poster_results_*.csv   Per-session results (created on each run)
+FB_Group-Poster.py        Main application (GUI + automation)
+safety.py                 Rate limits, warning detection, post history
+tests/                    Unit tests (pip install pytest; pytest)
+fb_poster_config.json     Saved configuration (password is never saved)
+fb_poster_history.json    Successful posts, for the daily limit and repeat check
+result/fb_poster_results_*.csv   Per-session results
 failed_groups.txt         Legacy error log (appended on each run)
 icons/
   linkedin_icon.png
@@ -99,7 +115,15 @@ icons/
 
 ## Version History
 
-### v3.0 — Current
+### v3.1 — Current
+- Account-safety limits: daily cap, per-run cap, long breaks, no repeat posts, error backoff
+- Stops the whole run on rate-limit, block, or checkpoint warnings (used to keep posting)
+- Cooldown now also applies after failures and skipped groups
+- A post is confirmed only when the dialog closes (used to assume success after 4 s)
+- Fixed false "group unavailable" skips, Chrome left open after failed login, broken
+  Ctrl+V on macOS, silent image-upload failures, UI read from a background thread, and more
+
+### v3.0
 - Same-type consecutive error tracking (terminate only after 5 of the same error in a row)
 - Group page unavailable check before posting (deleted/banned groups skipped, never terminate)
 - "This content isn't available" removed from rate-limit patterns — handled separately
@@ -128,11 +152,20 @@ icons/
 
 ---
 
-## Notes
+## Keeping your account safe
 
-- This tool automates browser actions using Selenium and a real Chrome window. It does not use any unofficial APIs.
-- Facebook actively detects automation. Using realistic cooldowns (45–70 seconds minimum) and a saved Chrome profile significantly reduces the chance of being flagged.
-- The tool stores your Chrome session in the User Data Dir (default: `C:\selenium_profile`). This allows the saved login to persist across runs.
+Facebook mostly restricts accounts because of **behaviour**, not because it spots Selenium: posting the same text to many groups quickly, posting too many times a day, and continuing after a warning. That's why this tool focuses on posting less, slower, and stopping early, rather than on hiding the browser.
+
+- Keep the defaults (90–180 s cooldown, 20 posts/day) or go lower. New or rarely used accounts should start with 5–10 posts a day.
+- **If the tool stops with a warning, wait at least 24 hours.** Retrying right away is what turns a temporary limit into a long restriction.
+- Vary your post text between runs. Identical text across many groups is the strongest spam signal.
+- Only post in groups you're a member of, where the rules allow your kind of post.
+- Use **Manual Login** with a saved Chrome profile (User Data Dir, default `C:\selenium_profile`), so you log in once and complete any 2FA yourself instead of the tool logging in every run.
+- This tool doesn't include CAPTCHA solving or fingerprint spoofing. They break with every Facebook update, and getting caught using them is treated much more harshly than ordinary automation.
+
+### Pages: use the official API instead
+
+If you want to post to a **Facebook Page you manage**, use the official [Graph API Pages endpoint](https://developers.facebook.com/docs/pages-api/posts/) (`POST /{page-id}/feed` with a Page access token). It is allowed by Facebook, so there is no ban risk. Posting to **groups** through the API is no longer possible: Meta removed the Groups API in April 2024, so groups can only be automated through the browser like this tool does.
 
 ---
 
