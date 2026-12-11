@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+fb_poster_config.json
+fb_poster_history.json
+fb_poster_history.json.tmp
+result/
+failed_groups.txt
